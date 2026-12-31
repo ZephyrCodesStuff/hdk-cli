@@ -19,7 +19,7 @@ use crate::commands::{
     profanity::Profanity,
     sceneid,
     sdat::Sdat,
-    sharc::Sharc,
+    sharc::{Sharc, SharcKeyArg},
     ArchiveType, EndianArg,
 };
 
@@ -84,6 +84,16 @@ fn parse_algorithm(alg: Option<&str>) -> Algorithm {
     }
 }
 
+fn parse_sharc_key(key: Option<&str>) -> Result<SharcKeyArg, String> {
+    match key.unwrap_or("default").to_ascii_lowercase().as_str() {
+        "default" => Ok(SharcKeyArg::Default),
+        "content" => Ok(SharcKeyArg::Content),
+        other => Err(format!(
+            "Unknown SHARC key '{other}'. Supported: default, content"
+        )),
+    }
+}
+
 // ── Parameter Structs ──────────────────────────────────────────────────────────
 
 #[derive(Deserialize, JsonSchema)]
@@ -114,6 +124,8 @@ pub struct HdkSharcParams {
     pub endian: Option<String>,
     #[schemars(description = "Whether to protect the archive (default: false)")]
     pub protect: Option<bool>,
+    #[schemars(description = "SHARC key preset: 'default' or 'content' (default: 'default')")]
+    pub key: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -253,13 +265,18 @@ impl HdkMcpServer {
     #[tool(description = "SHARC operations: create (pack dir to SHARC), extract (extract SHARC to dir), or inspect.")]
     async fn hdk_sharc(&self, Parameters(params): Parameters<HdkSharcParams>) -> Result<CallToolResult, rmcp::ErrorData> {
         let input_path = PathBuf::from(&params.input);
+        let key = match parse_sharc_key(params.key.as_deref()) {
+            Ok(key) => key,
+            Err(e) => return Ok(mcp_error(e)),
+        };
+
         match params.action.to_ascii_lowercase().as_str() {
             "create" | "c" => {
                 let output = params.output.map(PathBuf::from).unwrap_or_else(|| input_path.with_extension("sharc"));
                 let endian = parse_endian(params.endian.as_deref());
                 let protect = params.protect.unwrap_or(false);
 
-                match Sharc::create(&input_path, &output, endian, protect) {
+                match Sharc::create(&input_path, &output, endian, protect, key) {
                     Ok(()) => Ok(mcp_success(format!("Successfully created SHARC archive at '{}'", output.display()))),
                     Err(e) => Ok(mcp_error(format!("Failed to create SHARC archive: {e}"))),
                 }
@@ -270,12 +287,12 @@ impl HdkMcpServer {
                     input_path.with_file_name(format!("{}_extracted", file_stem.to_string_lossy()))
                 });
 
-                match Sharc::extract(&input_path, &output) {
+                match Sharc::extract(&input_path, &output, key) {
                     Ok(()) => Ok(mcp_success(format!("Successfully extracted SHARC to '{}'", output.display()))),
                     Err(e) => Ok(mcp_error(format!("Failed to extract SHARC: {e}"))),
                 }
             }
-            "inspect" | "i" => match Sharc::inspect(&input_path) {
+            "inspect" | "i" => match Sharc::inspect(&input_path, key) {
                 Ok(info) => Ok(mcp_success(info)),
                 Err(e) => Ok(mcp_error(format!("Failed to inspect SHARC: {e}"))),
             },

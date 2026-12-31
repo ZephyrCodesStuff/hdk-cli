@@ -4,7 +4,7 @@ use std::{
 };
 
 use binrw::{BinRead, Endian};
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 use rand::RngExt;
 
 use hdk_archive::{
@@ -14,23 +14,42 @@ use hdk_archive::{
 
 use crate::{
     commands::{ArchiveEntryResult, CompressedFile, EndianArg, Execute, IArg, IOArgs, common},
-    keys::{SHARC_DEFAULT_KEY, SHARC_FILES_KEY},
+    keys::{SHARC_DEFAULT_KEY, SHARC_FILES_KEY, SHARC_SDAT_KEY},
     magic,
 };
 
 #[cfg(feature = "rayon")]
 use rayon::prelude::*;
 
+/// Key preset used to encrypt/decrypt SHARC archive headers and entry tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum SharcKeyArg {
+    /// Default key used for core SHARC archives
+    #[default]
+    Default,
+    /// Content key used for SDAT/content SHARC archives
+    Content,
+}
+
+impl SharcKeyArg {
+    pub const fn key_bytes(self) -> [u8; 32] {
+        match self {
+            Self::Default => SHARC_DEFAULT_KEY,
+            Self::Content => SHARC_SDAT_KEY,
+        }
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Sharc {
     /// Create a SHARC archive
     #[clap(alias = "c")]
     Create {
-        /// Input directory to create SDAT from
+        /// Input directory to create SHARC from
         #[clap(short, long)]
         input: PathBuf,
 
-        /// Output SDAT file path
+        /// Output SHARC file path
         #[clap(short, long)]
         output: PathBuf,
 
@@ -41,13 +60,31 @@ pub enum Sharc {
         /// Whether to protect the SHARC archive
         #[clap(short, long, default_value_t = false)]
         protect: bool,
+
+        /// Key preset to use when encrypting the SHARC archive
+        #[clap(short, long, value_enum, default_value_t = SharcKeyArg::Default)]
+        key: SharcKeyArg,
     },
     /// Extract a SHARC archive
     #[clap(alias = "x")]
-    Extract(IOArgs),
+    Extract {
+        #[clap(flatten)]
+        io: IOArgs,
+
+        /// Key preset to use when decrypting the SHARC archive
+        #[clap(short, long, value_enum, default_value_t = SharcKeyArg::Default)]
+        key: SharcKeyArg,
+    },
     /// Inspect a SHARC archive and print its contents
     #[clap(alias = "i")]
-    Inspect(IArg),
+    Inspect {
+        #[clap(flatten)]
+        input: IArg,
+
+        /// Key preset to use when decrypting the SHARC archive
+        #[clap(short, long, value_enum, default_value_t = SharcKeyArg::Default)]
+        key: SharcKeyArg,
+    },
 }
 
 impl Execute for Sharc {
@@ -58,9 +95,10 @@ impl Execute for Sharc {
                 output,
                 endian,
                 protect,
-            } => Self::create(&input, &output, endian, protect),
-            Self::Extract(args) => Self::extract(&args.input, &args.output),
-            Self::Inspect(args) => Self::inspect(&args.input).map(|info| {
+                key,
+            } => Self::create(&input, &output, endian, protect, key),
+            Self::Extract { io, key } => Self::extract(&io.input, &io.output, key),
+            Self::Inspect { input, key } => Self::inspect(&input.input, key).map(|info| {
                 eprintln!("{info}");
             }),
         };
@@ -77,6 +115,7 @@ impl Sharc {
         output: &Path,
         endian: EndianArg,
         protect: bool,
+        key: SharcKeyArg,
     ) -> Result<(), String> {
         let endianness = Endianness::from(endian);
         let flags = if protect {
@@ -86,7 +125,7 @@ impl Sharc {
         };
 
         let mut archive_writer =
-            SharcBuilder::new(SHARC_DEFAULT_KEY, SHARC_FILES_KEY).with_flags(flags);
+            SharcBuilder::new(key.key_bytes(), SHARC_FILES_KEY).with_flags(flags);
 
         let mut output_file = common::create_output_file(output)?;
 
@@ -208,7 +247,7 @@ impl Sharc {
         Ok(())
     }
 
-    pub fn extract(input: &Path, output: &Path) -> Result<(), String> {
+    pub fn extract(input: &Path, output: &Path, key: SharcKeyArg) -> Result<(), String> {
         #[cfg(not(feature = "memmap2"))]
         let data = std::fs::read(input).map_err(|e| format!("failed to read input file: {e}"))?;
 
@@ -233,12 +272,11 @@ impl Sharc {
         //     hdk_archive::sharc::reader::SharcReader::open(file, crate::keys::SHARC_DEFAULT_KEY)
         //         .map_err(|e| format!("failed to open SHARC archive: {e}"))?;
 
+        let archive_key = key.key_bytes();
         let endian: Endian = magic::magic_to_endianess(&magic).into();
         let sharc = match endian {
-            Endian::Little => {
-                SharcArchive::read_le_args(&mut reader, (SHARC_DEFAULT_KEY, data_len))
-            }
-            Endian::Big => SharcArchive::read_be_args(&mut reader, (SHARC_DEFAULT_KEY, data_len)),
+            Endian::Little => SharcArchive::read_le_args(&mut reader, (archive_key, data_len)),
+            Endian::Big => SharcArchive::read_be_args(&mut reader, (archive_key, data_len)),
         }
         .map_err(|e| format!("failed to read SHARC archive: {e}"))?;
 
@@ -311,7 +349,7 @@ impl Sharc {
         Ok(())
     }
 
-    pub fn inspect(input: &Path) -> Result<String, String> {
+    pub fn inspect(input: &Path, key: SharcKeyArg) -> Result<String, String> {
         use std::fmt::Write;
 
         let data = std::fs::read(input).map_err(|e| format!("failed to read input file: {e}"))?;
@@ -322,12 +360,11 @@ impl Sharc {
 
         let mut reader = std::io::Cursor::new(&data);
         let endian: Endian = magic::magic_to_endianess(&magic).into();
+        let archive_key = key.key_bytes();
 
         let sharc = match endian {
-            Endian::Little => {
-                SharcArchive::read_le_args(&mut reader, (SHARC_DEFAULT_KEY, data_len))
-            }
-            Endian::Big => SharcArchive::read_be_args(&mut reader, (SHARC_DEFAULT_KEY, data_len)),
+            Endian::Little => SharcArchive::read_le_args(&mut reader, (archive_key, data_len)),
+            Endian::Big => SharcArchive::read_be_args(&mut reader, (archive_key, data_len)),
         }
         .map_err(|e| format!("failed to read SHARC archive: {e}"))?;
 

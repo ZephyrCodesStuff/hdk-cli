@@ -69,6 +69,9 @@ The binary is invoked as `hdk`. All sub-commands support `--help` for usage deta
 | :-------------- | :---: | :----------------------------------------------------- |
 | `sharc create`  |  `c`  | Pack a directory into a PlayStation Home SHARC archive |
 | `sharc extract` |  `x`  | Unpack a SHARC archive to a directory                  |
+| `sharc inspect` |  `i`  | Inspect a SHARC archive and print its contents         |
+
+All `sharc` sub-commands accept `-k` / `--key` with values `default` (default, for core SHARC archives) or `content` (for SDAT/content SHARC archives).
 
 ### `bar` — BAR archives
 
